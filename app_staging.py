@@ -104,7 +104,7 @@ def apply():
 # -------- FASE 9: alteracoes atomicas POR REGISTO, somente STAGING --------
 # Mantem as rotas anteriores para compatibilidade com os testes de Fase 8.
 # Apenas cria/altera clientes e reservas. Eliminacoes ficam bloqueadas.
-COLLECTIONS=('clients','reservations')
+COLLECTIONS=('clients','partners','reservations')
 MAX_OPS=20
 
 def record_hash(value):
@@ -136,56 +136,90 @@ def validate_record_ops(body):
         used.add((kind,ident2))
         if not isinstance(record,dict) or str(record.get('id',''))!=ident2:return False
         if before is None:
-            if kind=='clients' and (not isinstance(record.get('name'),str) or not record['name'].strip()):return False
+            if kind in ('clients','partners') and (not isinstance(record.get('name'),str) or not record['name'].strip()):return False
             if kind=='reservations' and (not isinstance(record.get('date'),str) or not isinstance(record.get('number'),str) or not re.fullmatch(r'\d{1,8}\.\d{2}',record['number'])):return False
         elif not isinstance(before,str) or len(before)!=64 or any(ch not in '0123456789abcdef' for ch in before):return False
     return len(json.dumps(body,ensure_ascii=False).encode())<=512*1024
 
 def merge_records(data,ops):
-    # Pure function: no destructive writes, no deletes, no mutation of input.
+    """Atomic record edits. Partner assignments are embedded in reservations.
+
+    Reconcile counters and ensure new partner order numbers cannot collide.
+    """
     result=json.loads(json.dumps(data,ensure_ascii=False))
     conflicts=[]
     for op in ops:
         kind=op['collection'];ident=op['id']
         existing=record_index(result[kind]).get(ident)
         if record_hash(existing)!=op['before_hash']:
-            conflicts.append({'collection':kind,'id':ident,'reason':'Registo alterado desde a versao offline.'})
+            conflicts.append({'collection':kind,'id':ident,'reason':'Registo alterado desde a versão offline.'})
     if conflicts:return None,conflicts
-    # Existing IDs are always updated in place. New IDs are assigned unique
-    # *server* display numbers, which may differ from their offline provisional numbers.
-    # The offline app reloads the authoritative state after confirmation.
-    client_numbers={int(r.get('number') or 0) for r in result['clients']}
-    client_counter=max([int(result.get('clientCounter') or 0),0]+list(client_numbers))
-    year_sequences={str(k):int(v) for k,v in (result.get('reservationCounters') or {}).items()}
-    used_res_numbers={str(r.get('number')) for r in result['reservations'] if r.get('number')}
-    for op in ops:
+    client_counter=max([int(result.get('clientCounter') or 0),0]+[int(x.get('number') or 0) for x in result['clients']])
+    partner_counter=max([int(result.get('partnerCounter') or 0),0]+[int(x.get('number') or 0) for x in result['partners']])
+    yearly={str(k):int(v) for k,v in (result.get('reservationCounters') or {}).items()}
+    used_res={str(r.get('number')) for r in result['reservations'] if r.get('number')}
+    orders={str(k):int(v) for k,v in (result.get('partnerOrderCounters') or {}).items()}
+    order_regex=re.compile(r'^NE\s+(\d+)\.(\d{4})$')
+    used_orders=set()
+    for r in result['reservations']:
+        order=str(r.get('partnerOrderNumber') or '').strip()
+        if not order:continue
+        used_orders.add(order)
+        m=order_regex.fullmatch(order)
+        if m:orders[m.group(2)]=max(orders.get(m.group(2),0),int(m.group(1)))
+    # Partner IDs are stable; only their display numbers may be remapped.
+    # Order ops by dependencies: partner before reservation.
+    for op in sorted(ops,key=lambda x:{'partners':0,'clients':1,'reservations':2}[x['collection']]):
         kind=op['collection'];ident=op['id']
         idx=next((i for i,v in enumerate(result[kind]) if str(v.get('id'))==ident),None)
         record=json.loads(json.dumps(op['record'],ensure_ascii=False))
         if idx is None:
             if kind=='clients':
-                if not str(record.get('name','')).strip():raise ValueError('Nome do cliente obrigatório.')
-                client_counter+=1
-                record['number']=client_counter
-                client_numbers.add(client_counter)
+                client_counter+=1;record['number']=client_counter
+            elif kind=='partners':
+                partner_counter+=1;record['number']=partner_counter
             else:
                 requested=record.get('number')
                 if not isinstance(requested,str) or not re.fullmatch(r'\d{1,8}\.\d{2}',requested):
                     raise ValueError('Número de reserva inválido.')
                 year=str(2000+int(requested.rsplit('.',1)[1]))
-                current_seq=int(year_sequences.get(year,0))
-                seq=current_seq+1
+                seq=yearly.get(year,0)+1
                 candidate=f'{seq:02d}.{year[-2:]}'
-                while candidate in used_res_numbers:
+                while candidate in used_res:
                     seq+=1;candidate=f'{seq:02d}.{year[-2:]}'
-                record['number']=candidate
-                year_sequences[year]=seq
-                used_res_numbers.add(candidate)
+                yearly[year]=seq;record['number']=candidate;used_res.add(candidate)
             result[kind].append(record)
         else:
+            if kind=='reservations':
+                old_order=str(result[kind][idx].get('partnerOrderNumber') or '').strip()
+                if old_order:used_orders.discard(old_order)
             result[kind][idx]=record
+        if kind=='reservations':
+            # Never keep a reservation pointing to a non-existent partner.
+            pid=record.get('partnerId')
+            if pid is not None and str(pid).strip() and not any(str(p.get('id'))==str(pid) for p in result['partners']):
+                raise ValueError('Reserva refere parceiro inexistente. Envio recusado.')
+            order=str(record.get('partnerOrderNumber') or '').strip()
+            if order:
+                m=order_regex.fullmatch(order)
+                if not m:raise ValueError('Número da nota de encomenda inválido.')
+                _,year=m.groups()
+                if not (pid or str(record.get('partnerName') or '').strip()):
+                    raise ValueError('Nota de encomenda sem parceiro.')
+                if order in used_orders:
+                    # Server authoritative note number prevents collisions.
+                    seq=orders.get(year,0)+1
+                    candidate=f'NE {seq:02d}.{year}'
+                    while candidate in used_orders:
+                        seq+=1;candidate=f'NE {seq:02d}.{year}'
+                    order=candidate;record['partnerOrderNumber']=order;orders[year]=seq
+                else:
+                    orders[year]=max(orders.get(year,0),int(m.group(1)))
+                used_orders.add(order)
     result['clientCounter']=client_counter
-    result['reservationCounters']=year_sequences
+    result['partnerCounter']=partner_counter
+    result['reservationCounters']=yearly
+    result['partnerOrderCounters']=orders
     return result,[]
 
 def record_proof(body):

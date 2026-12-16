@@ -1,0 +1,10 @@
+{
+  "manifest": {
+    "version": "0.6.2",
+    "channel": "staging",
+    "test_only": true,
+    "approved": false,
+    "notes": "Aviso de demonstração V7. Não contém atualização de código nem autoriza instalação."
+  },
+  "signature": "VpIo13qIQyHF7xK5gGF0NIxNfNSBA3KI7Hnksp1Paz62StNml05vuJytl53noZinnlZRV8mkfbBQ1kzNBZcpAw=="
+}

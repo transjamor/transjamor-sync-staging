@@ -1,5 +1,5 @@
 """TRANSJAMOR Sync LAB — isolated staging PostgreSQL ONLY; NEVER deploy on production."""
-import os, hmac, hashlib, json, secrets
+import os, hmac, hashlib, json, secrets, re
 from urllib.parse import urlsplit,unquote
 from flask import Flask,request,jsonify
 import psycopg
@@ -135,7 +135,10 @@ def validate_record_ops(body):
         if (kind,ident2) in used:return False
         used.add((kind,ident2))
         if not isinstance(record,dict) or str(record.get('id',''))!=ident2:return False
-        if before is not None and (not isinstance(before,str) or len(before)!=64 or any(ch not in '0123456789abcdef' for ch in before)):return False
+        if before is None:
+            if kind=='clients' and (not isinstance(record.get('name'),str) or not record['name'].strip()):return False
+            if kind=='reservations' and (not isinstance(record.get('date'),str) or not isinstance(record.get('number'),str) or not re.fullmatch(r'\d{1,8}\.\d{2}',record['number'])):return False
+        elif not isinstance(before,str) or len(before)!=64 or any(ch not in '0123456789abcdef' for ch in before):return False
     return len(json.dumps(body,ensure_ascii=False).encode())<=512*1024
 
 def merge_records(data,ops):
@@ -148,11 +151,41 @@ def merge_records(data,ops):
         if record_hash(existing)!=op['before_hash']:
             conflicts.append({'collection':kind,'id':ident,'reason':'Registo alterado desde a versao offline.'})
     if conflicts:return None,conflicts
+    # Existing IDs are always updated in place. New IDs are assigned unique
+    # *server* display numbers, which may differ from their offline provisional numbers.
+    # The offline app reloads the authoritative state after confirmation.
+    client_numbers={int(r.get('number') or 0) for r in result['clients']}
+    client_counter=max([int(result.get('clientCounter') or 0),0]+list(client_numbers))
+    year_sequences={str(k):int(v) for k,v in (result.get('reservationCounters') or {}).items()}
+    used_res_numbers={str(r.get('number')) for r in result['reservations'] if r.get('number')}
     for op in ops:
         kind=op['collection'];ident=op['id']
         idx=next((i for i,v in enumerate(result[kind]) if str(v.get('id'))==ident),None)
-        if idx is None:result[kind].append(op['record'])
-        else:result[kind][idx]=op['record']
+        record=json.loads(json.dumps(op['record'],ensure_ascii=False))
+        if idx is None:
+            if kind=='clients':
+                if not str(record.get('name','')).strip():raise ValueError('Nome do cliente obrigatório.')
+                client_counter+=1
+                record['number']=client_counter
+                client_numbers.add(client_counter)
+            else:
+                requested=record.get('number')
+                if not isinstance(requested,str) or not re.fullmatch(r'\d{1,8}\.\d{2}',requested):
+                    raise ValueError('Número de reserva inválido.')
+                year=str(2000+int(requested.rsplit('.',1)[1]))
+                current_seq=int(year_sequences.get(year,0))
+                seq=current_seq+1
+                candidate=f'{seq:02d}.{year[-2:]}'
+                while candidate in used_res_numbers:
+                    seq+=1;candidate=f'{seq:02d}.{year[-2:]}'
+                record['number']=candidate
+                year_sequences[year]=seq
+                used_res_numbers.add(candidate)
+            result[kind].append(record)
+        else:
+            result[kind][idx]=record
+    result['clientCounter']=client_counter
+    result['reservationCounters']=year_sequences
     return result,[]
 
 def record_proof(body):

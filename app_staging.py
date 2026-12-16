@@ -103,8 +103,8 @@ def apply():
 
 # -------- FASE 9: alteracoes atomicas POR REGISTO, somente STAGING --------
 # Mantem as rotas anteriores para compatibilidade com os testes de Fase 8.
-# Apenas cria/altera clientes e reservas. Eliminacoes ficam bloqueadas.
-COLLECTIONS=('clients','partners','reservations')
+# Apenas cria/altera motoristas, clientes, parceiros e reservas. Eliminacoes bloqueadas.
+COLLECTIONS=('drivers','clients','partners','reservations')
 MAX_OPS=20
 
 def record_hash(value):
@@ -136,7 +136,7 @@ def validate_record_ops(body):
         used.add((kind,ident2))
         if not isinstance(record,dict) or str(record.get('id',''))!=ident2:return False
         if before is None:
-            if kind in ('clients','partners') and (not isinstance(record.get('name'),str) or not record['name'].strip()):return False
+            if kind in ('clients','partners','drivers') and (not isinstance(record.get('name'),str) or not record['name'].strip()):return False
             if kind=='reservations' and (not isinstance(record.get('date'),str) or not isinstance(record.get('number'),str) or not re.fullmatch(r'\d{1,8}\.\d{2}',record['number'])):return False
         elif not isinstance(before,str) or len(before)!=64 or any(ch not in '0123456789abcdef' for ch in before):return False
     return len(json.dumps(body,ensure_ascii=False).encode())<=512*1024
@@ -169,12 +169,15 @@ def merge_records(data,ops):
         if m:orders[m.group(2)]=max(orders.get(m.group(2),0),int(m.group(1)))
     # Partner IDs are stable; only their display numbers may be remapped.
     # Order ops by dependencies: partner before reservation.
-    for op in sorted(ops,key=lambda x:{'partners':0,'clients':1,'reservations':2}[x['collection']]):
+    for op in sorted(ops,key=lambda x:{'drivers':0,'partners':1,'clients':2,'reservations':3}[x['collection']]):
         kind=op['collection'];ident=op['id']
         idx=next((i for i,v in enumerate(result[kind]) if str(v.get('id'))==ident),None)
         record=json.loads(json.dumps(op['record'],ensure_ascii=False))
         if idx is None:
-            if kind=='clients':
+            if kind=='drivers':
+                # Motoristas são identificados por ID estável; não existe contador global.
+                pass
+            elif kind=='clients':
                 client_counter+=1;record['number']=client_counter
             elif kind=='partners':
                 partner_counter+=1;record['number']=partner_counter

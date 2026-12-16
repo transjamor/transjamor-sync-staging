@@ -268,3 +268,21 @@ def records_apply():
             c.execute('UPDATE offline_sync_lab_state SET revision=%s,data=%s::jsonb WHERE id=1',(newrev,json.dumps(merged,ensure_ascii=False)))
             c.execute('INSERT INTO offline_sync_lab_receipts(request_id,revision,digest) VALUES(%s,%s,%s)',(body['request_id'],newrev,receipt_digest))
     return jsonify(ok=True,revision=newrev,environment='transjamor-staging')
+# V8: exclusivamente publica avisos publicos de versao STAGING; nao consulta nem altera PostgreSQL.
+@app.get('/updates/staging/manifest.json')
+def update_manifest_staging_v8():
+    from pathlib import Path
+    from flask import Response
+    path=Path(__file__).resolve().parent/'canal_staging_assinado.json'
+    if not path.is_file():return jsonify(error='Aviso STAGING ainda nao publicado.'),404
+    if path.stat().st_size>16384:return jsonify(error='Aviso demasiado grande.'),413
+    try:
+        raw=path.read_text(encoding='utf-8')
+        envelope=json.loads(raw)
+        if not isinstance(envelope,dict) or set(envelope)!={'manifest','signature'}:
+            raise ValueError('formato invalido')
+    except Exception:
+        return jsonify(error='Aviso publicado invalido.'),503
+    response=Response(raw,content_type='application/json; charset=utf-8')
+    response.headers['Cache-Control']='no-store'
+    return response
